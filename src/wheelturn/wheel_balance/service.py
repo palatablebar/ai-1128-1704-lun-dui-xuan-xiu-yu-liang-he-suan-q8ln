@@ -4,8 +4,9 @@ from ..axle_pairing.contracts import PairingSheetCapacity
 from ..axle_pairing.service import prepare_pairing_sheet, propose_pairing_sheet_line
 from ..machining_replay.service import review_rim_measurement as make_decision
 from ..margin_ridge.service import estimate_axle_card_batch
+from ..settings import EXPOSURE_LIMIT
 from .accounting import rim_measurement_observed_risk, balance_pairing_sheet, settle_pairing_sheet
-from .contracts import Comparison, Readout
+from .contracts import Comparison, CoverageSide, CoverageVerdict, Readout
 
 
 def pairing_sheet_replay_shift(axle_card_observed):
@@ -56,6 +57,94 @@ def compare(rim_measurement_fit, pairing_check_report, axle_card_history, pairin
         gained.update(a - b)
         lost.update(b - a)
     return Comparison(_aggregate(rim_measurement_model), _aggregate(rim_measurement_baseline), tuple(sorted(lost)), tuple(sorted(gained)))
+
+
+def coverage_replay_batches(rim_measurement_fit, pairing_check_report, replay_population, pairing_sheet_capacity):
+    """Rank every visible ticket in each shift, without dropping receipt-less ones.
+
+    ``replay_population`` carries point-in-time snapshots and, where a usable
+    receipt was available at the replay horizon, the measured outcome.  A
+    ticket with an unknown outcome still competes for the same capacity; its
+    missing result never removes it from the ranking.
+    """
+    batch = tuple(replay_population)
+    scores = estimate_axle_card_batch(rim_measurement_fit, [ticket.axle_card for ticket in batch])
+    route_books = {}
+    for ticket, estimate in zip(batch, scores, strict=True):
+        route_key = pairing_sheet_replay_shift(ticket.axle_card)
+        route_books.setdefault(route_key, []).append((ticket, estimate))
+    for route in sorted(route_books):
+        claims = route_books[route]
+        anchor = max(ticket.axle_card.signed_at for ticket, _ in claims)
+        decisions = [(ticket.axle_card, estimate, make_decision(ticket.axle_card, estimate, pairing_check_report))
+                     for ticket, estimate in claims]
+        predicted = prepare_pairing_sheet((propose_pairing_sheet_line(entry, decision, anchor) for entry, _, decision in decisions), pairing_sheet_capacity)
+        axle_card_reference = prepare_pairing_sheet((propose_pairing_sheet_line(entry, decision, anchor, rim_measurement_observed_risk(estimate.rim_measurement_baseline))
+                              for entry, estimate, decision in decisions), pairing_sheet_capacity)
+        for schedule in (predicted, axle_card_reference):
+            balance_pairing_sheet(schedule, pairing_sheet_capacity)
+        labels = {ticket.axle_card.key: ticket.outcome for ticket, _ in claims}
+        yield predicted, axle_card_reference, labels
+
+
+def _carries_high_risk(outcome):
+    return outcome is not None and rim_measurement_observed_risk(outcome) >= EXPOSURE_LIMIT
+
+
+def coverage_verdict(rim_measurement_fit, pairing_check_report, replay_population, pairing_sheet_capacity):
+    """Compare how many high-risk rounds each ranking covers under one budget.
+
+    Only tickets whose measured outcome was available at the replay horizon
+    count toward coverage.  Every other ticket is risk-unknown: its later
+    receipt cannot re-rank the original plan, so the verdict reports a bound.
+    If an unknown ticket would decide the outcome -- scheduled by exactly one
+    of the two rankings -- the result is ``held`` and the verdict must not be
+    closed until those receipts arrive.
+    """
+    model = {'scheduled': 0, 'hr_known': 0, 'covered': 0, 'unknown': 0}
+    baseline = {'scheduled': 0, 'hr_known': 0, 'covered': 0, 'unknown': 0}
+    model_only_unknown = baseline_only_unknown = 0
+    contested = []
+    for predicted, prior, labels in coverage_replay_batches(rim_measurement_fit, pairing_check_report, replay_population, pairing_sheet_capacity):
+        model_status = {row.propose_pairing_sheet_line.key: row.status for row in predicted.rows}
+        baseline_status = {row.propose_pairing_sheet_line.key: row.status for row in prior.rows}
+        for key, outcome in labels.items():
+            model_scheduled = model_status[key] == 'scheduled'
+            baseline_scheduled = baseline_status[key] == 'scheduled'
+            model['scheduled'] += model_scheduled
+            baseline['scheduled'] += baseline_scheduled
+            if outcome is None:
+                model['unknown'] += model_scheduled
+                baseline['unknown'] += baseline_scheduled
+                if model_scheduled and not baseline_scheduled:
+                    model_only_unknown += 1
+                    contested.append(key)
+                elif baseline_scheduled and not model_scheduled:
+                    baseline_only_unknown += 1
+                    contested.append(key)
+                continue
+            high_risk = _carries_high_risk(outcome)
+            model['hr_known'] += high_risk
+            baseline['hr_known'] += high_risk
+            model['covered'] += high_risk and model_scheduled
+            baseline['covered'] += high_risk and baseline_scheduled
+    delta = model['covered'] - baseline['covered']
+    delta_lower = delta - baseline_only_unknown
+    delta_upper = delta + model_only_unknown
+    if delta_lower > 0:
+        verdict = 'model_more'
+    elif delta_upper < 0:
+        verdict = 'baseline_more'
+    elif delta_lower == 0 and delta_upper == 0:
+        verdict = 'tie'
+    else:
+        verdict = 'held'
+    return CoverageVerdict(
+        CoverageSide(model['scheduled'], model['hr_known'], model['covered'], model['unknown']),
+        CoverageSide(baseline['scheduled'], baseline['hr_known'], baseline['covered'], baseline['unknown']),
+        sum(ticket.risk_unknown for ticket in replay_population),
+        delta_lower, delta_upper, verdict, tuple(sorted(contested)),
+    )
 
 
 def districts(pairing_sheet):

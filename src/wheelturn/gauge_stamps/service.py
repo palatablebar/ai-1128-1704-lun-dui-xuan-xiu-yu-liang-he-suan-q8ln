@@ -1,7 +1,7 @@
 from collections import Counter
 from datetime import timedelta
 
-from .contracts import AxleCardWindowedPopulation, AxleCardEvidence, WheelCardEditionWindow
+from .contracts import AxleCardWindowedPopulation, AxleCardEvidence, ReplayTicket, WheelCardEditionWindow
 from .vintages import index_axle_cards, axle_card_first_arrival, match_lathe_gauge, lathe_gauge_index, axle_card_available_at
 from ..settings import HISTORIC_SNAPSHOT_HOURS
 
@@ -51,7 +51,37 @@ def reconstruct_axle_card_history(axle_cards, lathe_gauges, wheel_card_edition_w
             bindings[section].append(lathe_gauge_evidence)
     for side in ('training', 'holdout'):
         bindings[side].sort(key=lambda pair: (pair.axle_card.measurement_at, pair.axle_card.key))
-    return AxleCardWindowedPopulation(*(tuple(bindings[role]) for role in ('training', 'holdout', 'current')), dict(counters), wheel_card_edition_window)
+    return AxleCardWindowedPopulation(*(tuple(bindings[role]) for role in ('training', 'holdout', 'current')), dict(counters),
+                                      wheel_card_edition_window,
+                                      reconstruct_replay_population(cutoff_books, completed, wheel_card_edition_window))
+
+
+def reconstruct_replay_population(cutoff_books, completed, wheel_card_edition_window: WheelCardEditionWindow):
+    """Every holdout-window ticket that was visible at its own replay horizon.
+
+    The snapshot is the same point-in-time revision the live ranking would have
+    seen.  It is kept even when no measured outcome is usable, so a ticket
+    without a receipt (or whose receipts later arrive too late or disagree)
+    still competes and can displace another ticket.  Such a ticket is marked
+    risk-unknown; its later receipt never re-ranks the original plan.
+    """
+    population = []
+    for axle_card_identity in sorted(cutoff_books):
+        ledger = cutoff_books[axle_card_identity]
+        if len({edition.service_window for edition in ledger}) != 1:
+            continue
+        signed = axle_card_first_arrival(ledger)
+        axle_card_partition, end_of_window = _phase_slot(signed, wheel_card_edition_window)
+        if axle_card_partition != 'holdout':
+            continue
+        seal = signed.measurement_at + timedelta(hours=HISTORIC_SNAPSHOT_HOURS)
+        snapshot = axle_card_available_at(ledger, min(seal, end_of_window))
+        if snapshot is None:
+            continue
+        lathe_gauge, reason = match_lathe_gauge(snapshot, completed, end_of_window)
+        population.append(ReplayTicket(snapshot, None if lathe_gauge is None else lathe_gauge.value, reason))
+    population.sort(key=lambda ticket: (ticket.axle_card.measurement_at, ticket.axle_card.key))
+    return tuple(population)
 
 
 def trace_wheel_card_edition(axle_card_population: AxleCardWindowedPopulation, key: str):

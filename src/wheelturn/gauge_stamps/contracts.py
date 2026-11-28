@@ -34,12 +34,35 @@ class AxleCardEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class ReplayTicket:
+    """A ticket that competed in the historical replay.
+
+    ``axle_card`` is the frozen, point-in-time revision.  ``outcome`` is the
+    measured remaining margin when it was already available at the replay
+    horizon; ``None`` means the risk is unknown for this replay (no receipt,
+    a late receipt that had not arrived yet, an immature receipt, or measured
+    receipts that disagree).  A late receipt arriving later must never change
+    which ranking the ticket competed in, so the snapshot is kept independent
+    of the outcome.
+    """
+
+    axle_card: AxleCard
+    outcome: float | None
+    reason: str | None
+
+    @property
+    def risk_unknown(self) -> bool:
+        return self.outcome is None
+
+
+@dataclass(frozen=True, slots=True)
 class AxleCardWindowedPopulation:
     rim_measurement_training: tuple[AxleCardEvidence, ...]
     pairing_check_holdout: tuple[AxleCardEvidence, ...]
     active_axle_cards: tuple[AxleCard, ...]
     excluded: dict[str, int]
     wheel_card_edition_window: WheelCardEditionWindow
+    replay_population: tuple[ReplayTicket, ...] = ()
 
     def counts(self):
         return {

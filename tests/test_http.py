@@ -24,6 +24,15 @@ def test_health_and_model_backcheck(client, pairing_sheet_desk):
     assert client.get('/docs').status_code == 200
 
 
+def test_coverage_endpoint_reads_the_frozen_replay(client, pairing_sheet_desk):
+    response = client.get('/api/model/coverage', params={'budget': 4})
+    assert response.status_code == 200
+    body = response.json()
+    assert body['verdict'] == 'model_more'
+    assert body['model']['high_risk_covered'] > body['baseline']['high_risk_covered']
+    assert client.get('/api/model/coverage', params={'budget': 151}).status_code == 422
+
+
 def test_http_publish_replay_and_csv_readback(client):
     result = client.get('/api/plan').json()
     payload = {'document': result['document'], 'expected_version': result['version'],

@@ -125,3 +125,67 @@ def test_negative_wait_window_or_release_before_availability_is_refused():
     with pytest.raises(ValueError, match='release_before_availability'):
         decision_lag(datetime(2026,10,1,tzinfo=timezone.utc), datetime(2026,9,30,tzinfo=timezone.utc))
     assert order_key(2, 4, 'b') < order_key(1, 1, 'a')
+
+
+def coverage_sheet(pairing_sheet_desk, budget):
+    return pairing_sheet_desk.coverage_verdict(budget)
+
+
+def test_coverage_population_keeps_receipt_less_tickets_competing(pairing_sheet_desk):
+    population = pairing_sheet_desk.axle_card_population.replay_population
+    assert len(population) > len(pairing_sheet_desk.axle_card_population.pairing_check_holdout)
+    unknown = [ticket for ticket in population if ticket.risk_unknown]
+    assert unknown
+    assert {ticket.reason for ticket in unknown} <= {'no_receipt', 'late_receipt', 'premature_receipt', 'conflicting_receipts'}
+    assert all(ticket.outcome is None for ticket in unknown)
+
+
+def test_coverage_compares_model_and_baseline_on_the_same_visible_population(pairing_sheet_desk):
+    result = coverage_sheet(pairing_sheet_desk, DEFAULT_BUDGET)
+    assert result['model']['scheduled'] == result['baseline']['scheduled']
+    assert result['model']['high_risk_known'] == result['baseline']['high_risk_known']
+    assert result['risk_unknown'] == sum(ticket.risk_unknown for ticket in pairing_sheet_desk.axle_card_population.replay_population)
+    assert result['delta_lower'] <= result['delta_upper']
+
+
+def test_coverage_verdict_reports_honest_bound_at_low_budget(pairing_sheet_desk):
+    result = coverage_sheet(pairing_sheet_desk, 4)
+    assert result['verdict'] == 'model_more'
+    assert result['delta_lower'] > 0
+    assert result['model']['high_risk_covered'] > result['baseline']['high_risk_covered']
+
+
+def test_coverage_is_held_when_unknown_ticket_would_decide(pairing_sheet_desk):
+    result = coverage_sheet(pairing_sheet_desk, 2)
+    assert result['verdict'] == 'held'
+    assert result['delta_lower'] == 0 < result['delta_upper']
+    assert result['contested_unknown']
+
+
+def test_coverage_zero_budget_ties_without_any_selection(pairing_sheet_desk):
+    result = coverage_sheet(pairing_sheet_desk, 0)
+    assert result['verdict'] == 'tie'
+    assert result['model']['scheduled'] == result['baseline']['scheduled'] == 0
+    assert result['delta_lower'] == result['delta_upper'] == 0
+
+
+def test_coverage_verdict_is_reproducible_across_frozen_windows(pairing_sheet_desk):
+    from wheelturn.workflow import PairingSheetDesk
+    second = PairingSheetDesk()
+    for budget in (2, 4, DEFAULT_BUDGET):
+        assert pairing_sheet_desk.coverage_verdict(budget) == second.coverage_verdict(budget)
+
+
+def test_late_receipt_backfill_restores_original_ranking(pairing_sheet_desk):
+    from wheelturn.gauge_stamps.contracts import ReplayTicket
+    population = pairing_sheet_desk.axle_card_population.replay_population
+    model, report = pairing_sheet_desk.rim_measurement_model, pairing_sheet_desk.pairing_check_report
+    cap = pairing_sheet_desk.pairing_sheet_capacity(DEFAULT_BUDGET)
+    original = pairing_sheet_desk.coverage_verdict(DEFAULT_BUDGET)
+    # Backfilling an unknown ticket's receipt must not move the original ranking.
+    filled = tuple(ReplayTicket(ticket.axle_card, 3.0 if ticket.risk_unknown else ticket.outcome, ticket.reason) for ticket in population)
+    from wheelturn.wheel_balance.service import coverage_verdict
+    recomputed = coverage_verdict(model, report, filled, cap).json()
+    assert recomputed['model']['scheduled'] == original['model']['scheduled']
+    assert recomputed['baseline']['scheduled'] == original['baseline']['scheduled']
+    assert recomputed['risk_unknown'] == 0

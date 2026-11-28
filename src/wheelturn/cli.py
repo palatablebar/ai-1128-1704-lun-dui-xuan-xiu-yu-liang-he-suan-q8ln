@@ -18,6 +18,8 @@ def build_parser():
     commands = parser.add_subparsers(dest='task', required=True)
     commands.add_parser('inbox', help='接收和隔离统计')
     commands.add_parser('backcheck', help='按时间窗口对比历史基线')
+    coverage = commands.add_parser('coverage', help='对比历史基线的风险覆盖率，未知风险时挂起')
+    coverage.add_argument('--budget', type=int, default=DEFAULT_BUDGET)
     commands.add_parser('history', help='查看签发历史')
     detail = commands.add_parser('ticket', help='查看单据的模型和复核证据')
     detail.add_argument('key')
@@ -57,6 +59,8 @@ def run(args):
         return pairing_sheet_desk.survey()
     if args.task == 'backcheck':
         return pairing_sheet_desk.pairing_check_report.serialize()
+    if args.task == 'coverage':
+        return pairing_sheet_desk.coverage_verdict(args.budget)
     if args.task == 'ticket':
         result = pairing_sheet_desk.detail(args.key)
         if result is None:

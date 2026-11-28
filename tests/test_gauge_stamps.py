@@ -113,3 +113,44 @@ def test_revision_diff_does_not_invent_an_unseen_revision(pairing_sheet_desk):
     with pytest.raises(ValueError, match='different_work_orders'):
         other = next(row for row in pairing_sheet_desk.axle_card_intake.records if row.key!=first.key and row.gauge_revision==1)
         compare_wheel_card_editions(first, replace(other, gauge_revision=2))
+
+
+def test_replay_population_includes_unmeasured_and_marks_them_unknown(pairing_sheet_desk):
+    population = pairing_sheet_desk.axle_card_population.replay_population
+    unknown = [ticket for ticket in population if ticket.risk_unknown]
+    assert unknown
+    assert {ticket.reason for ticket in unknown} <= {'no_receipt', 'late_receipt', 'premature_receipt', 'conflicting_receipts'}
+    measured = [ticket for ticket in population if not ticket.risk_unknown]
+    assert all(ticket.outcome is not None for ticket in measured)
+    assert len(population) == len(pairing_sheet_desk.axle_card_population.pairing_check_holdout) + len(unknown)
+
+
+def test_replay_population_agrees_with_matured_holdout(pairing_sheet_desk):
+    matured = {pair.axle_card.key: pair for pair in pairing_sheet_desk.axle_card_population.pairing_check_holdout}
+    replay = {ticket.axle_card.key: ticket for ticket in pairing_sheet_desk.axle_card_population.replay_population}
+    for key, pair in matured.items():
+        ticket = replay[key]
+        assert not ticket.risk_unknown
+        assert ticket.outcome == pair.target
+        assert ticket.axle_card == pair.axle_card
+
+
+def test_late_receipt_does_not_re_rank_the_replay_population(pairing_sheet_desk):
+    from wheelturn.workflow import ROOT
+    from wheelturn.axle_cards.contracts import LatheGauge
+    from wheelturn.axle_cards.service import load_axle_card_packet
+    from wheelturn.gauge_stamps.service import reconstruct_replay_population
+    from wheelturn.gauge_stamps.vintages import index_axle_cards, lathe_gauge_index
+    window = pairing_sheet_desk.wheel_card_edition_window
+    intake, lathe_gauges, _ = load_axle_card_packet(ROOT / 'sample_data')
+    books, completed = index_axle_cards(intake.records), lathe_gauge_index(lathe_gauges)
+    baseline = reconstruct_replay_population(books, completed, window)
+    missing = next(ticket for ticket in baseline if ticket.reason == 'no_receipt')
+    # A receipt that only arrives after the holdout horizon must not change membership or order.
+    late = LatheGauge(missing.axle_card.key, missing.axle_card.gauge_revision,
+                      window.pairing_check_holdout_end + timedelta(days=1),
+                      window.pairing_check_holdout_end + timedelta(days=2), 1.0)
+    extended = reconstruct_replay_population(books, lathe_gauge_index((*lathe_gauges, late)), window)
+    assert [ticket.axle_card.key for ticket in baseline] == [ticket.axle_card.key for ticket in extended]
+    assert next(ticket for ticket in extended if ticket.axle_card.key == missing.axle_card.key).risk_unknown
+

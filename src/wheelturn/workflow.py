@@ -10,7 +10,7 @@ from .margin_ridge.service import fit, estimate_axle_card
 from .machining_replay.service import replay_pairing_sheet, review_rim_measurement
 from .axle_pairing.contracts import PairingSheetCapacity
 from .axle_pairing.service import prepare_pairing_sheet, propose_pairing_sheet_line
-from .wheel_balance.service import compare, districts, pairing_sheet_physical_readout, balance_pairing_sheet
+from .wheel_balance.service import compare, coverage_verdict, districts, pairing_sheet_physical_readout, balance_pairing_sheet
 from .lathe_register.export import digest
 from .settings import AREA_LIMIT, CHANNELS, CHANNEL_LIMITS, DEFAULT_BUDGET, SIGNALS, TARGET_NAME
 from .settings import EVALUATION_END, FREEZE, VALIDATION_START, EMBARGO_HOURS, MODEL_LABEL, CAPACITY_LABEL
@@ -30,9 +30,16 @@ class PairingSheetDesk:
         self.forecasts = {key: review_rim_measurement(self.active_axle_cards[key], rim_measurement, self.pairing_check_report)
                           for key, rim_measurement in self.rim_measurements.items()}
         self.replay = lru_cache(maxsize=16)(self._replay)
+        self.coverage = lru_cache(maxsize=16)(self._coverage)
 
     def _replay(self, budget):
         return compare(self.rim_measurement_model, self.pairing_check_report, self.axle_card_population.pairing_check_holdout, self.pairing_sheet_capacity(budget)).json()
+
+    def _coverage(self, budget):
+        return coverage_verdict(self.rim_measurement_model, self.pairing_check_report, self.axle_card_population.replay_population, self.pairing_sheet_capacity(budget)).json()
+
+    def coverage_verdict(self, budget=DEFAULT_BUDGET):
+        return self.coverage(budget)
 
     def pairing_sheet_capacity(self, budget):
         if not isinstance(budget, int) or not 0 <= budget <= 150:

@@ -159,6 +159,10 @@ def create_app(pairing_sheet_desk=None, lathe_certificate=None):
     def validation():
         return pairing_sheet_desk.pairing_check_report.serialize()
 
+    @app.get('/api/model/coverage')
+    def coverage(budget: int = Query(DEFAULT_BUDGET, ge=0, le=150)):
+        return pairing_sheet_desk.coverage_verdict(budget)
+
     @app.get('/api/plan.csv')
     def csv_plan(budget: int = Query(DEFAULT_BUDGET, ge=0, le=150)):
         body = export_pairing_sheet_csv(pairing_sheet_desk.pairing_sheet(budget))
